@@ -83,10 +83,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     // "All Apps" sheet.
     // Home screen as a grid of apps (4 to a row, no dock): the "All Apps" sheet is always open and is the home.
     private static final boolean GRID_HOME = true;
-    private static final int COLUMNS = GRID_HOME ? 4 : 5, VISIBLE_ROWS = GRID_HOME ? 2 : 3;
+    // Light frosted glass (the bar behind the first row and the round buttons), and the Wi-Fi pill (off: round buttons only).
+    private static final boolean GLASS_LIGHT = true, NETWORK_PILL = false;
+    private static final int COLUMNS = GRID_HOME ? 4 : 5, VISIBLE_ROWS = GRID_HOME ? 1 : 3;
     // All Apps like CleanXiaomiTV: five 286 x 160 tiles to a row under the header, three rows in view.
     private static final float GRID_W = GRID_HOME ? 394 : 286, GRID_H = GRID_HOME ? 222 : 160, GRID_GAP = GRID_HOME ? 40 : 53,
-            GRID_ROW = GRID_HOME ? 316 : 250, GRID_TOP = GRID_HOME ? 233 : 266, GRID_RADIUS = GRID_HOME ? 28 : 26;
+            GRID_ROW = GRID_HOME ? 316 : 250, GRID_TOP = GRID_HOME ? 690 : 266, GRID_RADIUS = GRID_HOME ? 28 : 26;
     private static final int SMOKE = 0xFF111113, INK = 0xFF1C1C1E, WHITE = 0xFFF5F5F7;
     private static final int UP_COLOR = 0xFF30D158, DOWN_COLOR = 0xFFFF453A;
     private static final long TOAST_MS = 6000, FADE_MS = 800;
@@ -95,6 +97,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private static final int SKY = 0, HERO = 1, STATUS = 2, PLATTER = 3, TILES = 4, DRAWER = 5, SHEET = 6, TOAST = 7;
     private static final int Z_STATUS = 0, Z_HERO = 1, Z_SHELF = 2, Z_DRAWER = 3;
     private static final ExecutorService LOADER = Executors.newSingleThreadExecutor();
+    // The photo of the day has its own thread: a slow or missing network must never hold up the apps.
+    private static final ExecutorService BING = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "bing");
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        return t;
+    });
     // Light design (the L_ constants): title, tab bar, three recommendation cards and the shelf.
     // The tab bar is a 68 px capsule; the cards sit on the 5-column grid (the wide one spans 3).
     private static final float L_TITLE_BASE = 130, L_TABBAR_TOP = 158, L_TABBAR_H = 68, L_CARDS_TOP = 262, L_CARD_H = 442;
@@ -292,7 +300,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private boolean bingBusy;
     private long bingTriedAt;
     private LinearGradient bingScrimTop, bingScrimBottom;
-    private Paint bingCreditPaint, lShelfName, lPill;
+    private Paint bingCreditPaint, lShelfName, lPill, lPhrase, lCardName;
+    private final RectF gridBar = new RectF();
     // Flat glass: the photo reduced, darkened and blurred, drawn through a rounded shape, plus a tint and a thin edge.
     private Bitmap bingSoft;
     private BitmapShader softShader;
@@ -443,7 +452,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         scene.setMotion(0.6f, 0f);
         updatePalette();
         // First time: right away (a cold start opens with the apps already there); missing logos come from reload().
-        setShelf(HomeApps.shelf(a, false));
+        List<HomeApps.Item> quick = HomeApps.shelf(a, false);
+        setShelf(quick);
+        if (GRID_HOME) setOthers(gridApps(a, quick, HomeApps.others(a)));   // the grid too; logos come from reload()
         setStatusItems(statusList(a));
         setDrawerItems(drawerList(a));
     }
@@ -674,6 +685,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         lShelfName.setShadowLayer(18 * k, 0, 2 * k, 0x73000000);
         lPill = Ui.text(Ui.medium, 26 * k, 0xF2FFFFFF);
         for (Paint t : new Paint[] {lClock, lGreet, lDate, lWeather}) t.setShadowLayer(14 * k, 0, 2 * k, 0xB0000000);
+        lPhrase = Ui.text(Ui.regular, 54 * k, 0xFFFFFFFF);
+        lPhrase.setTypeface(android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.ITALIC));
+        lPhrase.setShadowLayer(16 * k, 0, 2 * k, 0xB0000000);
+        lCardName = Ui.text(Ui.medium, 34 * k, 0xFFFFFFFF);
+        lCardName.setTextAlign(Paint.Align.CENTER);
         buttonPaint = Ui.text(Ui.semibold, 29 * k, INK);
         capsuleText = Ui.numbers(Ui.medium, 29 * k, 0xF2FFFFFF);
         tipPaint = Ui.text(Ui.semibold, 25 * k, 0xF2FFFFFF);
@@ -1871,6 +1887,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     // MARK: - "All Apps" sheet
 
     private void setOthers(List<HomeApps.Item> list) {
+        android.util.Log.i("FreeMyTV", "apps ready: " + list.size() + ", " + (SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()) + " ms after start");
         others = list;
         gridFocus = new Spring[list.size()];
         for (int i = 0; i < gridFocus.length; i++) gridFocus[i] = new Spring(0.3f, 0.82f, 0);
@@ -1948,6 +1965,17 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         float gridWidth = COLUMNS * GRID_W + (COLUMNS - 1) * GRID_GAP;
         float left = (1920 - gridWidth) / 2 * k;
         float gridTop = GRID_TOP * k;
+        if (GRID_HOME) {
+            // Frosted bar behind the focused row, the greeting above it (it fades as the rows scroll).
+            gridBar.set(left - 40 * k, gridTop - 38 * k, left + gridWidth * k + 40 * k, gridTop + (GRID_H + 38 + 48) * k);
+            flatGlass(c, gridBar, 64 * k, 0);
+            float a = 1 - Ui.clamp(scroll.value * 2);
+            if (a > 0.02f) {
+                lPhrase.setAlpha(Math.round(255 * a));
+                String phrase = phrase();
+                c.drawText(phrase, left - Ui.leftBearing(lPhrase, phrase), gridBar.top - 34 * k, lPhrase);
+            }
+        }
         c.save();
         c.clipRect(0, (GRID_HOME ? 212 : 233) * k, w, h);   // the rows scroll under the header
         for (int i = 0; i < n; i++) {
@@ -1980,6 +2008,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         if (it.tile != null) roundImage(c, it.tile, it.tileShader, cell, r);
         else if (it.logo != null) drawLogoCard(c, it, cell, r);
+        else drawLabelCard(c, it, cell, r);
         if (f > 0.01f) {
             float bh = base.height();
             if (cardSheen == null || cardSheenH != bh) {
@@ -3172,6 +3201,24 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (!silent) click.move();
     }
 
+    /** "Boa tarde." in the language of the home screen, drawn in serif italic above the bar. */
+    private String phrase() {
+        String g = greeting();
+        return g.charAt(0) + g.substring(1).toLowerCase(java.util.Locale.ROOT) + ".";
+    }
+
+    /** An app with no banner and no logo yet: its name on a dark card. */
+    private void drawLabelCard(Canvas c, HomeApps.Item it, RectF box, float r) {
+        tileFill.setShader(new LinearGradient(box.left, box.top, box.left, box.bottom, 0xFF26262A, 0xFF121214, Shader.TileMode.CLAMP));
+        tileFill.setAlpha(255);
+        c.drawRoundRect(box, r, r, tileFill);
+        tileFill.setShader(null);
+        if (it.label == null) return;
+        fitPaint.set(lCardName);
+        String name = TextUtils.ellipsize(it.label, fitPaint, box.width() - 24 * k, TextUtils.TruncateAt.END).toString();
+        c.drawText(name, box.centerX(), box.centerY() + Ui.halfCap(lCardName), lCardName);
+    }
+
     /** An app that has a logo and no banner (the shelf's apps): a card in its brand colors with the logo in the middle. */
     private void drawLogoCard(Canvas c, HomeApps.Item it, RectF box, float r) {
         int[] style = TILE_STYLE.get(it.key);
@@ -3208,7 +3255,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             softFill.setColor(0xFFFFFFFF);
             c.drawRoundRect(r, radius, radius, softFill);
             softFill.setShader(null);
-            softFill.setColor(0x520A140E);
+            softFill.setColor(GLASS_LIGHT ? 0x38FFFFFF : 0x520A140E);
             c.drawRoundRect(r, radius, radius, softFill);
         } else {
             softFill.setShader(null);
@@ -3222,7 +3269,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         float edge = 1.5f * k;
         softStroke.setStyle(Paint.Style.STROKE);
         softStroke.setStrokeWidth(edge);
-        softStroke.setColor(0x38FFFFFF);
+        softStroke.setColor(GLASS_LIGHT ? 0x66FFFFFF : 0x38FFFFFF);
         softRect.set(r.left + edge / 2, r.top + edge / 2, r.right - edge / 2, r.bottom - edge / 2);
         c.drawRoundRect(softRect, radius - edge / 2, radius - edge / 2, softStroke);
     }
@@ -3270,7 +3317,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         final java.io.File dir = getContext().getFilesDir();
         String lang = Ui.language == null ? "" : Ui.language.toLowerCase(java.util.Locale.ROOT);
         final String market = lang.startsWith("pt") ? "pt-BR" : lang.startsWith("es") ? "es-ES" : "en-US";
-        LOADER.execute(() -> {
+        BING.execute(() -> {
             try {
                 java.io.File img = new java.io.File(dir, "bing-photo.jpg"), meta = new java.io.File(dir, "bing-photo.txt");
                 String saved = meta.exists() ? readText(meta) : "";
@@ -3278,7 +3325,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 String savedDay = nl < 0 ? "" : saved.substring(0, nl), savedCredit = nl < 0 ? "" : saved.substring(nl + 1).trim();
                 boolean have = img.exists();
                 if (have && bing == null) publishBing(img, tw, th, savedCredit, savedDay);
-                if (!today.equals(savedDay) || !have) {
+                if ((!today.equals(savedDay) || !have) && !networkLabel().isEmpty()) {   // offline: the saved photo only
                     try {
                         String json = new String(httpBytes("https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1&mkt=" + market), "UTF-8");
                         JSONObject first = new JSONObject(json).getJSONArray("images").getJSONObject(0);
@@ -3345,6 +3392,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 softShader = null;
                 bingCredit = fc;
                 bingDay = fd;
+                android.util.Log.i("FreeMyTV", "photo on screen " + (SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()) + " ms after start");
                 // The photo replaces any background in use: the glass reads it from now on.
                 bgTo = null;
                 bgFrom = null;
@@ -3399,8 +3447,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     private static byte[] httpBytes(String address) throws java.io.IOException {
         java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(address).openConnection();
-        conn.setConnectTimeout(10_000);
-        conn.setReadTimeout(25_000);
+        conn.setConnectTimeout(6_000);
+        conn.setReadTimeout(15_000);
         conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) FreeMyTV");
         try {
             if (conn.getResponseCode() != 200) throw new java.io.IOException("HTTP " + conn.getResponseCode());
@@ -3566,6 +3614,13 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
      * the date on the clock's baseline.
      */
     private void drawClock(Canvas c) {
+        if (GRID_HOME) {   // only the clock, top left
+            float size = lClock.getTextSize();
+            lClock.setTextSize(88 * k);
+            c.drawText(clockText, 96 * k - Ui.leftBearing(lClock, clockText), 150 * k, lClock);
+            lClock.setTextSize(size);
+            return;
+        }
         float x = MARGIN * k;
         String hello = greeting();
         c.drawText(hello, x - Ui.leftBearing(lGreet, hello), L_GREET_BASE * k, lGreet);
@@ -3668,7 +3723,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
      */
     private void drawLightButtons(Canvas c) {
         applyTone();
-        drawNetworkPill(c);
+        if (NETWORK_PILL) drawNetworkPill(c);
         for (int i = 0; i < lightButtons.size(); i++) {
             HomeApps.Item it = lightButtons.get(i);
             RectF r = topRects[3 + i];
